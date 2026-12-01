@@ -32,7 +32,8 @@ and must not be assumed to exist until they appear in `g help`.
 ./g branches                  # local branches with their state
 ./g branch-summary            # the current branch against its base
 ./g grep --list               # repositories in the cross-repo index
-./g log -n 3                  # the last three commits in the history
+./g log -n 3                  # this branch's last three commits (whole history on the base)
+./g log --all                 # the whole history, even on a feature branch
 ./g branch-log                # the commits this branch adds
 ./g contributors -n 3         # the three busiest authors
 ./g repos                     # repositories g has been run in

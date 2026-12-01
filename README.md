@@ -32,7 +32,7 @@ g version
 | `g branches` | List local branches with their state |
 | `g branch-summary` | Summarise the current branch against its base |
 | `g grep` | `git grep` here, or across every indexed repository |
-| `g log` | The whole history, commit by commit |
+| `g log` | The commits of this branch, or the whole history on the base, commit by commit |
 | `g branch-log` | The commits this branch adds, with their changes |
 | `g clone` | Clone into `<repo>/<default-branch>`, ready for worktrees |
 | `g contributors`, `g who` | Who has written this repository, by number of commits |
@@ -93,15 +93,35 @@ and would report a repository with no history.
 
 ## `g log`
 
-The whole history, in the blocks `g branch-log` prints — hash, subject,
-author, age, message and the files each commit changed. Nothing stops the walk
-at a base, so it runs back through the entire history.
+The commits of the current branch, in the blocks `g branch-log` prints — hash,
+subject, author, age, message and the files each commit changed.
+
+On a feature branch that is what it adds to its base, found the way
+`g branch-log` finds it, so a branch cut a minute ago with nothing committed
+lists no commits instead of main's whole past under its own name. When there
+are uncommitted changes the report says how many. On the base branch itself, on
+a detached HEAD, or in a repository with no base, nothing narrows the walk and
+it is the whole history, 20 commits unless `-n` says otherwise.
 
 ```bash
-g log            # the last 20 commits
-g log -n 0       # all of them
+g log            # this branch's commits; the last 20 on the base
+g log --all      # the whole history, even on a feature branch
+g log -n 0       # no limit on the base
 g log -n 5 -s    # five commits, with per-file line counts
 ```
+
+```
+Commits
+────────
+Branch           feature
+Base             main
+
+No commits: feature is level with main.
+2 uncommitted files — g status shows them.
+g log --all shows the whole history.
+```
+
+The whole history, on the base or with `--all`:
 
 ```
 Commits
@@ -116,9 +136,10 @@ Author           Paul Taylor
            A  added.txt
 ```
 
-There is no `Base` or `Diff` row, because there is nothing to measure against.
-Everything else — the options, the colours, the merge annotation, `--no-body` —
-is shared with `g branch-log`, which is the same code behind a range that stops.
+The whole history has no `Base` or `Diff` row, because there is nothing to
+measure against. Everything else — the options, the colours, the merge
+annotation, `--no-body` — is shared with `g branch-log`, which is the same code
+behind a range that stops.
 
 Going to a terminal, the report is paged through `$G_PAGER`, `$PAGER` or `less`,
 with git's own `LESS=FRX` default so colour survives and the last screen stays
@@ -171,16 +192,19 @@ arrow between them. With `-s` each file is followed by its line counts, `-`
 standing in for a binary. A merge commit has no file list — git does not
 diff one — so the block says `merge of 2 parents` instead of looking empty.
 
-**The base** is `main`, `master` or `develop` when the current branch already
-contains one of them, local before origin; failing that, the nearest ancestor
-branch. This is deliberately not `g branch-summary`'s rule, which always takes
+**The base** is whichever of `main`, `master`, `develop` or `dev`, local or on
+origin, the current branch forked from most recently — it does not matter that
+the base has moved on since, which is the normal state of a branch that has
+lived for a day. On a tie local comes before origin; failing any of them, the
+nearest ancestor branch. This is deliberately not `g branch-summary`'s rule, which always takes
 the nearest ancestor: a sibling branch merged back in is nearer by commit
 count but makes a useless range. Name a `BASE` to overrule it. Standing on the
 base itself, the range becomes the commits you have not pushed yet, and a
 repository with no base at all says so and points at `g log`.
 
-`g log` is the same report without the stopping point, and `g branch-summary`
-is the aggregated view of the same range.
+`g log` is the same report, narrowed the same way on a feature branch and
+unnarrowed with `--all`, and `g branch-summary` is the aggregated view of the
+same range.
 
 ## `g grep`
 

@@ -3536,36 +3536,58 @@ _log_emit() {
   fi
 }
 
-# _log_detect_base — branch-summary's rule, with one difference: once a
-# well-known integration branch is behind HEAD, it wins outright. A sibling
-# branch merged back in is nearer by commit count and would make the range
-# "everything since that merge", which answers a question nobody asked.
+# _log_detect_base — the well-known integration branch HEAD forked from. The
+# test is the fork point, not whether the branch is still behind HEAD: once main
+# has moved on, main is no longer an ancestor of HEAD, yet main..HEAD is still
+# exactly what this branch adds, and asking for an ancestor made the base vanish
+# for every branch that outlived a push to main. Of the candidates, the one that
+# leaves the fewest commits on this side wins, local before origin on a tie, so a
+# branch cut from develop is not measured against main. Only well-known names
+# are considered: a sibling branch merged back in is nearer by commit count and
+# would make the range "everything since that merge", which answers a question
+# nobody asked. Anything else falls back to the nearest ancestor.
 _log_detect_base() {
-  local b
-  for b in main origin/main master origin/master develop origin/develop; do
-    if git rev-parse --verify --quiet "$b" >/dev/null 2>&1 &&
-      git merge-base --is-ancestor "$b" HEAD 2>/dev/null; then
-      printf '%s\n' "$b"
-      return 0
+  local b mb count best='' best_count=0
+  for b in main origin/main master origin/master \
+    develop origin/develop dev origin/dev; do
+    if ! git rev-parse --verify --quiet "$b" >/dev/null 2>&1; then
+      continue
+    fi
+    mb=$(git merge-base "$b" HEAD 2>/dev/null) || continue
+    count=$(git rev-list --count "${mb}..HEAD" 2>/dev/null) || continue
+    if [[ -z "$best" ]] || (( count < best_count )); then
+      best="$b"
+      best_count=$count
     fi
   done
+
+  if [[ -n "$best" ]]; then
+    printf '%s\n' "$best"
+    return 0
+  fi
   _bs_nearest_base
 }
 
 log_usage() {
-  section "g log — the whole history, one commit at a time"
+  section "g log — the commits of this branch, one at a time"
 
   cat <<'EOF'
 Usage:
   g log [options]
 
-Lists the history of the current branch, newest first, in the same commit
+Lists the commits of the current branch, newest first, in the same commit
 blocks g branch-log uses: hash, subject, author, age, message and changed
-files. Nothing stops the walk, so it runs back through the whole history,
-showing 20 commits unless -n says otherwise.
+files.
+
+On a feature branch that is the commits it adds to its base, so a branch
+with no commits of its own lists none, however much history it was cut from.
+On the base branch itself, on a detached HEAD, or when no base can be found,
+it is the whole history, showing 20 commits unless -n says otherwise.
 
 Options:
-  -n, --limit N   Show at most N commits (0 for all of them; default 20)
+  -a, --all       The whole history, even on a feature branch
+  -n, --limit N   Show at most N commits (0 for all of them; the default is
+                  20 for the whole history and everything for a branch)
   -s, --stat      Add per-file added and removed line counts
       --no-body   Leave out commit message bodies
       --no-pager  Don't page the output
@@ -3573,7 +3595,7 @@ Options:
 
 Long output is paged when it goes to a terminal, through G_PAGER, PAGER or less.
 
-For just the commits this branch adds, use g branch-log.
+The base is found as g branch-log finds it; g branch-log BASE names one.
 EOF
 
   printf '\n'
@@ -3598,13 +3620,14 @@ Options:
 
 Long output is paged when it goes to a terminal, through G_PAGER, PAGER or less.
 
-BASE defaults to main, master or develop when HEAD already contains one of
-them, local before origin, and otherwise to the nearest ancestor branch. On a
-base branch itself that leaves the commits you have not pushed yet.
+BASE defaults to whichever of main, master, develop or dev (local or origin)
+this branch forked from most recently, whether or not that branch has moved on
+since, and otherwise to the nearest ancestor branch. On a base branch itself
+that leaves the commits you have not pushed yet.
 
 g branch-summary always takes the nearest ancestor; a sibling branch merged
-back in is nearer by commit count but makes a useless range. g log shows the
-whole history instead, in the same format.
+back in is nearer by commit count but makes a useless range. g log takes the
+same base on a feature branch, and shows the whole history with --all.
 EOF
 
   printf '\n'
@@ -3660,19 +3683,32 @@ _log_page() {
   _log_main "$mode" "$@" | LESS="${LESS:-FRX}" sh -c "$pager"
 }
 
+# _log_dirty_count — how many paths have uncommitted changes, untracked ones
+# included: a branch that has just been cut has no commits yet, and this is
+# where its work is.
+_log_dirty_count() {
+  local line n=0
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      n=$(( n + 1 ))
+    fi
+  done < <(git status --porcelain 2>/dev/null || true)
+  printf '%s\n' "$n"
+}
+
 # _log_main MODE [options] [BASE] — the one implementation behind both commands.
 # MODE is `branch` for the range up to the base, `history` for the whole of
 # HEAD; the range is settled first and everything after it is shared, so the two
 # commands cannot drift apart in either behaviour or formatting.
 _log_main() {
-  local mode="$1" usage_line='g log [-n N] [-s] [--no-body]'
+  local mode="$1" usage_line='g log [-a] [-n N] [-s] [--no-body]'
   shift
 
   LOG_STAT=false
   LOG_WANT_BODY=true
   LOG_LIMIT=0
   LOG_LIMIT_SET=false
-  local base_arg=''
+  local base_arg='' all=false
 
   if [[ "$mode" == "branch" ]]; then
     usage_line='g branch-log [-n N] [-s] [--no-body] [BASE]'
@@ -3690,6 +3726,13 @@ _log_main() {
         ;;
       -s|--stat)
         LOG_STAT=true
+        shift
+        ;;
+      -a|--all)
+        if [[ "$mode" == "branch" ]]; then
+          die "unknown option: $1"
+        fi
+        all=true
         shift
         ;;
       --no-body)
@@ -3749,13 +3792,30 @@ _log_main() {
 
   require_repo
 
-  local current base mb range fork='' whole=false
+  local current base='' mb range fork='' whole=false scoped=false
   if ! current=$(git rev-parse --abbrev-ref HEAD 2>/dev/null); then
     die 'no commits yet — there is nothing to log'
   fi
 
+  # g log on a feature branch is that branch's commits: the whole history of a
+  # branch cut from main is main's, and listing it under a fresh branch reads
+  # as though the branch had written it. The base branch itself, a detached
+  # HEAD and a repository with no base have no branch to scope to, so they
+  # keep the whole history.
+  if [[ "$mode" == "history" && "$all" != "true" && "$current" != 'HEAD' ]]; then
+    base=$(_log_detect_base)
+    if [[ -n "$base" && "$base" != "$current" && "${base#origin/}" != "$current" ]]; then
+      mode=branch
+      scoped=true
+    else
+      base=''
+    fi
+  fi
+
   if [[ "$mode" == "branch" ]]; then
-    if [[ -n "$base_arg" ]]; then
+    if [[ "$scoped" == "true" ]]; then
+      :  # the base was settled above
+    elif [[ -n "$base_arg" ]]; then
       base="$base_arg"
       if ! git rev-parse --verify --quiet "$base" >/dev/null; then
         die "no such branch: ${base}"
@@ -3821,6 +3881,14 @@ _log_main() {
       muted "No commits: you are on ${base}."
     else
       muted "No commits: ${current} is level with ${base}."
+      local dirty
+      dirty=$(_log_dirty_count)
+      if (( dirty > 0 )); then
+        muted "${dirty} uncommitted $(_plural "$dirty" file files) — g status shows $(_plural "$dirty" it them)."
+      fi
+    fi
+    if [[ "$scoped" == "true" ]]; then
+      muted 'g log --all shows the whole history.'
     fi
     printf '\n'
     return 0
@@ -3917,6 +3985,10 @@ _log_main() {
   if (( shown < total )); then
     printf '\n'
     muted "$(( total - shown )) more $(_plural "$(( total - shown ))" commit commits), not shown — raise -n to see them."
+  fi
+  if [[ "$scoped" == "true" ]]; then
+    printf '\n'
+    muted "Only what ${current} adds to ${base}; g log --all shows the whole history."
   fi
 
   printf '\n'
