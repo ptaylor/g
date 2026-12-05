@@ -1890,6 +1890,441 @@ cmd_branches() {
   fi
 }
 
+# ── g branch-delete ─────────────────────────────────────────────────────────
+# New rather than ported: the branch-deletion script, reshaped into a command
+# that asks before each deletion and never touches a branch that is checked
+# out. A branch is a candidate when every commit it adds is in the base branch
+# (locally or on origin), when git cherry finds every patch there (rebased or
+# cherry-picked work), or when the head of a merged pull request contains it
+# (squash-merged work, read through gh when it is installed).
+#
+# Being checked out is the one hard rule: the current branch and every branch
+# used by a worktree are listed as kept and never deleted, with or without
+# --force. git refuses those deletions anyway.
+#
+# git branch -D is deliberate. The tests above are stricter than git's own
+# merged test, and a squash-merged branch is not an ancestor of the base, so
+# -d would refuse exactly the branches this command exists to clear.
+
+BD_DRY_RUN=false
+BD_YES=false
+BD_FORCE=false
+BD_FETCH=true
+BD_USE_PR=true
+BD_BASE=''
+
+# _bd_patch_equivalent BRANCH REF — true when git cherry finds no commit on
+# BRANCH whose patch is missing from REF. This catches work that was rebased
+# or cherry-picked rather than merged, which an ancestry test misses.
+_bd_patch_equivalent() {
+  local out
+  out=$(git cherry "$2" "$1" 2>/dev/null) || return 1
+  if printf '%s\n' "$out" | grep -q '^+'; then
+    return 1
+  fi
+  return 0
+}
+
+bd_usage() {
+  section "g branch-delete — remove merged local branches"
+
+  cat <<'EOF'
+Usage:
+  g branch-delete [options]
+
+Finds the local branches whose work is already in the base branch, then asks
+before deleting each one. A branch is a candidate when every commit it adds is
+already in the base branch locally or on origin, when git cherry finds every
+patch there (rebased or cherry-picked work), or when the head of a merged pull
+request contains it (squash-merged work; read with gh when installed).
+
+The current branch and any branch checked out in a worktree are never
+deleted, with or without --force: they are listed as kept, and git would
+refuse anyway.
+
+Options:
+  -n, --dry-run    List the candidates and change nothing
+  -y, --yes        Delete every candidate without asking
+  -f, --force      Also offer branches whose work is not in the base yet.
+                   Each still has to be confirmed unless --yes is given
+  -b, --base REF   Compare against REF instead of the detected base branch
+      --no-pr      Do not read merged pull requests with gh
+      --no-fetch   Do not fetch origin before comparing
+  -h, --help       Show this help
+
+Only local branches are deleted. A remote branch of the same name is left
+alone, and the tip of every deleted branch is logged under the git directory
+so it can be restored with `git branch NAME SHA`.
+EOF
+
+  printf '\n'
+}
+
+cmd_branch_delete() {
+  BD_DRY_RUN=false
+  BD_YES=false
+  BD_FORCE=false
+  BD_FETCH=true
+  BD_USE_PR=true
+  BD_BASE=''
+
+  while (( $# )); do
+    case "$1" in
+      -h|--help)
+        bd_usage
+        return 0
+        ;;
+      -n|--dry-run)
+        BD_DRY_RUN=true
+        shift
+        ;;
+      -y|--yes)
+        BD_YES=true
+        shift
+        ;;
+      -f|--force)
+        BD_FORCE=true
+        shift
+        ;;
+      --no-pr)
+        BD_USE_PR=false
+        shift
+        ;;
+      --no-fetch)
+        BD_FETCH=false
+        shift
+        ;;
+      -b|--base)
+        if (( $# < 2 )); then
+          die 'usage: g branch-delete [-n] [-y] [-f] [-b BASE]'
+        fi
+        BD_BASE="$2"
+        shift 2
+        ;;
+      --base=*)
+        BD_BASE="${1#*=}"
+        shift
+        ;;
+      -*)
+        die "unknown option: $1"
+        ;;
+      *)
+        die 'usage: g branch-delete [options]'
+        ;;
+    esac
+  done
+
+  require_repo
+
+  if [[ -z "$(git show-ref --heads 2>/dev/null || true)" ]]; then
+    section 'Branch cleanup'
+    printf '\n'
+    muted 'No local branches.'
+    printf '\n'
+    return 0
+  fi
+
+  if [[ "$BD_FETCH" == true ]] && git remote | grep -qx origin; then
+    if ! git fetch --quiet origin 2>/dev/null; then
+      warn 'could not fetch origin; comparing against the refs already here'
+    fi
+  fi
+
+  local base short_base current
+  if [[ -n "$BD_BASE" ]]; then
+    if ! git rev-parse --verify --quiet "${BD_BASE}^{commit}" >/dev/null 2>&1; then
+      die "not a branch or commit: ${BD_BASE}"
+    fi
+    base="$BD_BASE"
+  else
+    base=$(base_ref)
+    if [[ -z "$base" ]]; then
+      die 'could not find a base branch (main, master or develop); pass -b BASE'
+    fi
+  fi
+  short_base="${base#origin/}"
+
+  # Containment is checked against both copies of the base: the local one may
+  # hold an unpushed merge, and origin's may hold a squash-merged PR.
+  local -a roots=()
+  roots[0]="$base"
+  if [[ "$base" == origin/* ]]; then
+    if git rev-parse --verify --quiet "${short_base}^{commit}" >/dev/null 2>&1; then
+      roots[${#roots[@]}]="$short_base"
+    fi
+  else
+    if git rev-parse --verify --quiet "origin/${short_base}^{commit}" >/dev/null 2>&1; then
+      roots[${#roots[@]}]="origin/${short_base}"
+    fi
+  fi
+
+  current=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || current=''
+
+  # Every branch checked out in any worktree, with the path it is in use at.
+  local -a wt_names=() wt_paths=()
+  local wt_path='' line
+  while IFS= read -r line; do
+    case "$line" in
+      'worktree '*) wt_path="${line#worktree }" ;;
+      'branch refs/heads/'*)
+        wt_names[${#wt_names[@]}]="${line#branch refs/heads/}"
+        wt_paths[${#wt_paths[@]}]="$wt_path"
+        ;;
+    esac
+  done < <(git worktree list --porcelain 2>/dev/null)
+
+  local gh_on=false gh_warned=false
+  if [[ "$BD_USE_PR" == true ]]; then
+    if command -v gh >/dev/null 2>&1; then
+      gh_on=true
+    else
+      info 'gh is not installed; branches merged only as squashed pull requests will look unmerged'
+    fi
+  fi
+
+  local -a c_name=() c_tip=() c_short=() c_reason=()
+  local -a k_name=() k_tip=() k_reason=()
+  local tip ref name short reason eligible unverifiable in_wt wt_at i root
+  local pr_out pr_num pr_oid ahead
+  local not_merged=0
+
+  while IFS=' ' read -r tip ref; do
+    name="${ref#refs/heads/}"
+    short="${tip:0:7}"
+
+    in_wt=false
+    wt_at=''
+    for (( i = 0; i < ${#wt_names[@]}; i++ )); do
+      if [[ "${wt_names[$i]}" == "$name" ]]; then
+        in_wt=true
+        wt_at="${wt_paths[$i]}"
+        break
+      fi
+    done
+
+    if [[ "$name" == "$current" ]]; then
+      k_name[${#k_name[@]}]="$name"
+      k_tip[${#k_tip[@]}]="$short"
+      k_reason[${#k_reason[@]}]='current branch'
+      continue
+    fi
+
+    if [[ "$in_wt" == true ]]; then
+      k_name[${#k_name[@]}]="$name"
+      k_tip[${#k_tip[@]}]="$short"
+      k_reason[${#k_reason[@]}]="checked out at $(relpath "$wt_at")"
+      continue
+    fi
+
+    if [[ "$name" == "$short_base" ]]; then
+      k_name[${#k_name[@]}]="$name"
+      k_tip[${#k_tip[@]}]="$short"
+      k_reason[${#k_reason[@]}]='base branch'
+      continue
+    fi
+
+    if [[ "$name" == 'main' || "$name" == 'master' || "$name" == 'develop' ]]; then
+      k_name[${#k_name[@]}]="$name"
+      k_tip[${#k_tip[@]}]="$short"
+      k_reason[${#k_reason[@]}]='integration branch'
+      continue
+    fi
+
+    eligible=false
+    reason=''
+    unverifiable=''
+
+    for root in "${roots[@]}"; do
+      if git merge-base --is-ancestor "$tip" "$root" 2>/dev/null; then
+        eligible=true
+        reason="merged into ${root}"
+        break
+      fi
+    done
+
+    if [[ "$eligible" != true ]]; then
+      for root in "${roots[@]}"; do
+        if _bd_patch_equivalent "$name" "$root"; then
+          eligible=true
+          reason="patches already in ${root}"
+          break
+        fi
+      done
+    fi
+
+    if [[ "$eligible" != true && "$gh_on" == true ]]; then
+      pr_out=''
+      if pr_out=$(gh pr list --state merged --head "$name" \
+          --json number,headRefOid \
+          --jq '.[] | "\(.number)\t\(.headRefOid)"' 2>/dev/null); then
+        :
+      else
+        gh_on=false
+        if [[ "$gh_warned" != true ]]; then
+          warn 'could not read merged pull requests with gh; continuing without them'
+          gh_warned=true
+        fi
+        pr_out=''
+      fi
+
+      while IFS=$'\t' read -r pr_num pr_oid; do
+        if [[ -z "$pr_oid" ]]; then
+          continue
+        fi
+        if ! git cat-file -e "${pr_oid}^{commit}" 2>/dev/null; then
+          git fetch --quiet origin "$pr_oid" >/dev/null 2>&1 || true
+        fi
+        if ! git cat-file -e "${pr_oid}^{commit}" 2>/dev/null; then
+          unverifiable="merged pull request #${pr_num} is not available locally"
+          continue
+        fi
+        if git merge-base --is-ancestor "$tip" "$pr_oid" 2>/dev/null; then
+          eligible=true
+          reason="merged (PR #${pr_num})"
+          break
+        fi
+      done <<<"$pr_out"
+    fi
+
+    if [[ "$eligible" != true ]]; then
+      if [[ -n "$unverifiable" ]]; then
+        k_name[${#k_name[@]}]="$name"
+        k_tip[${#k_tip[@]}]="$short"
+        k_reason[${#k_reason[@]}]="$unverifiable"
+        continue
+      fi
+      if [[ "$BD_FORCE" == true ]]; then
+        if ahead=$(git rev-list --count "${roots[0]}..${tip}" 2>/dev/null); then
+          reason="forced: $(_plural "$ahead" '1 commit' "${ahead} commits") not in ${roots[0]}"
+        else
+          reason="forced: base comparison unavailable"
+        fi
+        eligible=true
+      else
+        not_merged=$(( not_merged + 1 ))
+        continue
+      fi
+    fi
+
+    c_name[${#c_name[@]}]="$name"
+    c_tip[${#c_tip[@]}]="$tip"
+    c_short[${#c_short[@]}]="$short"
+    c_reason[${#c_reason[@]}]="$reason"
+  done < <(git show-ref --heads 2>/dev/null || true)
+
+  section 'Deletion candidates'
+
+  if (( ${#c_name[@]} == 0 )); then
+    printf '\n'
+    muted 'None. Every other local branch is in use or not merged.'
+  else
+    table_begin
+    table_add 'BRANCH' 'TIP' 'WHY'
+    for (( i = 0; i < ${#c_name[@]}; i++ )); do
+      if [[ "${c_reason[$i]}" == forced:* ]]; then
+        table_add_styled "$C_YELLOW" \
+          "${c_name[$i]}" "${c_short[$i]}" "${c_reason[$i]}"
+      else
+        table_add "${c_name[$i]}" "${c_short[$i]}" "${c_reason[$i]}"
+      fi
+    done
+    table_flush
+  fi
+
+  if (( ${#k_name[@]} > 0 )); then
+    section 'Branches kept'
+    table_begin
+    table_add 'BRANCH' 'TIP' 'WHY'
+    for (( i = 0; i < ${#k_name[@]}; i++ )); do
+      table_add "${k_name[$i]}" "${k_tip[$i]}" "${k_reason[$i]}"
+    done
+    table_flush
+  fi
+
+  if [[ "$BD_DRY_RUN" == true ]]; then
+    printf '\n'
+    kv 'Base' "$base"
+    if (( not_merged > 0 )); then
+      kv 'Not merged' "$(_plural "$not_merged" '1 branch' "${not_merged} branches")"
+    fi
+    kv 'Would delete' "$(_plural "${#c_name[@]}" '1 branch' "${#c_name[@]} branches")"
+    printf '\n'
+    muted 'Nothing was deleted.'
+    printf '\n'
+    return 0
+  fi
+
+  local deleted=0 declined=0 failed=0 log='' git_common out
+
+  if (( ${#c_name[@]} > 0 )); then
+    if [[ "$BD_YES" != true ]] && ! have_tty; then
+      printf '\n' >&2
+      die 'no terminal is available to confirm; pass -n to preview or -y to delete'
+    fi
+
+    printf '\n'
+    for (( i = 0; i < ${#c_name[@]}; i++ )); do
+      name="${c_name[$i]}"
+      tip="${c_tip[$i]}"
+      short="${c_short[$i]}"
+
+      if [[ "$BD_YES" != true ]]; then
+        if ! ask_yes_no "Delete branch '${name}' (${short})?"; then
+          info "kept ${name}"
+          declined=$(( declined + 1 ))
+          continue
+        fi
+      fi
+
+      # Record the tip before deleting, so a crash between the two leaves the
+      # recovery information behind rather than only the reflog.
+      if [[ -z "$log" ]]; then
+        git_common=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+        log="${git_common}/g-branch-delete-$(date +%Y%m%d-%H%M%S).log"
+      fi
+      printf '%s %s\n' "$tip" "$name" >> "$log"
+
+      if out=$(git branch -D -- "$name" 2>&1); then
+        ok "deleted ${name} (${short})"
+        deleted=$(( deleted + 1 ))
+      else
+        err "could not delete ${name}"
+        if [[ -n "$out" ]]; then
+          printf '%s\n' "$out" | relay
+        fi
+        failed=$(( failed + 1 ))
+      fi
+    done
+  fi
+
+  printf '\n'
+  kv 'Base' "$base"
+  if (( not_merged > 0 )); then
+    kv 'Not merged' "$(_plural "$not_merged" '1 branch' "${not_merged} branches")"
+  fi
+  if (( ${#c_name[@]} > 0 )); then
+    if (( deleted == ${#c_name[@]} )); then
+      kv 'Deleted' "$(_plural "$deleted" '1 branch' "${deleted} branches")"
+    else
+      kv 'Deleted' "${deleted} of ${#c_name[@]}"
+    fi
+  else
+    kv 'Deleted' 'none'
+  fi
+  if (( declined > 0 )); then
+    kv 'Declined' "$declined"
+  fi
+  if (( failed > 0 )); then
+    kv 'Failed' "$failed"
+  fi
+  if [[ -n "$log" ]]; then
+    kv 'Log' "$(relpath "$log")"
+    printf '\n'
+    muted 'Restore a branch with: git branch NAME SHA'
+  fi
+  printf '\n'
+}
+
 # ── g untracked ─────────────────────────────────────────────────────────────
 # Ported from ~/bitbucket/pftylr/utils/git/git-untracked.
 #
@@ -5898,6 +6333,7 @@ Commands:
   version             Show the version
   clone               Clone into a branch directory, ready for worktrees
   branches            List local branches with their state
+  branch-delete       Delete merged local branches, one confirmation at a time
   branch-summary      Summarise the current branch against its base
   branch-log          The commits this branch adds, with their changes
   contributors, who   Who has written this repository, by number of commits
@@ -5953,6 +6389,9 @@ run_cmd() {
       ;;
     branches)
       cmd_branches "$@"
+      ;;
+    branch-delete)
+      cmd_branch_delete "$@"
       ;;
     branch-summary)
       cmd_branch_summary "$@"

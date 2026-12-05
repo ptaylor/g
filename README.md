@@ -30,6 +30,7 @@ g version
 | `g help` | Show usage |
 | `g version` | Show the version |
 | `g branches` | List local branches with their state |
+| `g branch-delete` | Delete merged local branches, one confirmation at a time |
 | `g branch-summary` | Summarise the current branch against its base |
 | `g grep` | `git grep` here, or across every indexed repository |
 | `g log` | The whole history, commit by commit |
@@ -601,6 +602,71 @@ different question: whether the branch has been merged upstream.
 
 `-m` leaves out the base branch and the branch you are on, since neither can be
 deleted.
+
+## `g branch-delete`
+
+Finds the local branches whose work is already in the base branch, lists them,
+and asks before deleting each one — new rather than ported, from a standalone
+branch-deletion script. The script deleted everything it considered eligible;
+this one never acts without a yes, and never touches a branch that is checked
+out.
+
+```bash
+g branch-delete             # list, then confirm each deletion
+g branch-delete -n          # list only
+g branch-delete -y          # delete every candidate without asking
+g branch-delete -f          # also offer branches not merged yet
+g branch-delete -b develop  # compare against another base
+```
+
+```
+Deletion candidates
+───────────────────
+BRANCH   TIP      WHY
+───────  ───────  ───────────────────────
+merged   91c0dfd  merged into main
+rebased  5f2b4ac  patches already in main
+
+Branches kept
+─────────────
+BRANCH  TIP      WHY
+──────  ───────  ─────────────────
+in-use  91c0dfd  checked out at wt
+main    d5a6de1  current branch
+
+? Delete branch 'merged' (91c0dfd)? [y/N] y
+✓ deleted merged (91c0dfd)
+? Delete branch 'rebased' (5f2b4ac)? [y/N] n
+• kept rebased
+
+Base             main
+Deleted          1 of 2
+Declined         1
+Log              .git/g-branch-delete-20261205-142346.log
+
+Restore a branch with: git branch NAME SHA
+```
+
+A candidate has every commit it adds already in the base: as ancestry (an
+ordinary merge), as patch identity (a rebase or cherry-pick), or inside the
+head of a merged pull request (a squash merge). The pull-request test needs
+`gh`; without it, a branch squash-merged on GitHub looks unmerged and is left
+alone. `--no-pr` skips the lookup, and `--no-fetch` skips the `origin` fetch.
+
+The current branch and any branch checked out in a worktree are never
+deleted — not even with `--force`. They are listed under "Branches kept", with
+the worktree they are open in, because deleting one would pull the branch out
+from under a working tree.
+
+`--force` widens the list to branches whose work is *not* in the base. Each is
+marked `forced` and still needs confirming unless `-y` is given, so it is a
+deliberate way to clear work you have decided to drop, not a shortcut past the
+prompt.
+
+Only local branches are deleted; a remote branch of the same name is left
+alone. Every tip is appended to a timestamped log in the git directory before
+the branch goes, so `git branch NAME SHA` brings one back. Without a terminal
+to confirm at, the command lists and stops unless `-y` is given.
 
 ## `g branch-summary`
 

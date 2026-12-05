@@ -14,8 +14,8 @@ is pleasant on a terminal and clean in a pipe.
 WIP. The dispatch skeleton, the presentation layer, and the commands ported so
 far are in place: `worktree` (alias `wt`), `gc`, `branches`, `branch-summary`,
 `grep`, `log`, `branch-log`, `contributors` (alias `who`) and `untracked`, plus
-`clone`, `large-files`, `repos`, `status` and `sync`, which are new rather than
-ports.
+`branch-delete`, `clone`, `large-files`, `repos`, `status` and `sync`, which are
+new rather than ports.
 Further commands are ported one at a time from `~/bitbucket/pftylr/utils/git`
 and must not be assumed to exist until they appear in `g help`.
 
@@ -31,6 +31,7 @@ and must not be assumed to exist until they appear in `g help`.
 ./g wt                        # list worktrees
 ./g wt -s                     # worktree status report
 ./g branches                  # local branches with their state
+./g branch-delete -n          # branches safe to delete, without deleting
 ./g branch-summary            # the current branch against its base
 ./g grep --list               # repositories in the cross-repo index
 ./g log -n 3                  # the last three commits in the history
@@ -101,6 +102,25 @@ bash -n g                     # syntax check
 - **Best Practices**:
   - Fix findings or suppress with a comment that explains why.
 - **Docs**: <https://www.shellcheck.net/wiki/>
+
+### GitHub CLI (optional)
+
+- **Role**: reads the head of a merged pull request in `g branch-delete`.
+  Squash-merging puts one new commit on the base, so the branch is neither an
+  ancestor of the base nor patch-identical to it; the PR head is the only
+  evidence left that the work landed.
+- **Version**: any current `gh` on PATH. Not required: without it the command
+  falls back to ancestry and patch identity and notes that squash-merged
+  branches may look unmerged.
+- **Best Practices**:
+  - Probe with `command -v gh` and degrade rather than refuse.
+  - Query only for branches not already proven merged locally; each call is a
+    network request.
+  - On failure, warn once, disable the lookup and continue with git-only
+    evidence.
+  - Treat a merge as proven only when the branch tip is an ancestor of the
+    merged PR head; a stale PR for a reused branch name must not qualify.
+- **Docs**: <https://cli.github.com/manual/>
 
 ## Keeping `.gitignore` current — required
 
