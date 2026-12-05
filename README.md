@@ -40,6 +40,7 @@ g version
 | `g status` | Branch, upstream and every changed file, as one report |
 | `g sync` | Commit, update and push one cached repository |
 | `g untracked` | List untracked files with size and age |
+| `g large-files` | List the biggest tracked files, biggest first |
 | `g gc` | Reclaim space in the repository |
 | `g worktree`, `g wt` | List worktrees and open or create one for a branch |
 
@@ -519,6 +520,47 @@ with a yellow `(ignored)` marker, and sizes use the same KiB/MiB/GiB units as
 Timestamps and sizes come from one batched `stat` rather than two processes per
 file: 2,000 untracked files list in about three seconds, against twenty for the
 per-file version.
+
+## `g large-files`
+
+The biggest files git tracks, biggest first — new rather than ported, taking
+the `largest-files.sh` idea and making the pattern optional and the limit an
+option.
+
+```bash
+g large-files               # the 20 biggest files at HEAD
+g large-files --max 50      # the 50 biggest
+g large-files .md           # the biggest Markdown files
+g large-files src/          # ...whose path contains src/
+g large-files --max 0 .go   # every Go file, biggest first
+g large-files --rev v1.0    # measure an older tree
+```
+
+```
+Largest tracked files
+─────────────────────
+     SIZE  FILE
+─────────  ─────────────────────────────
+  1.9 MiB  testdata/huge.json
+  ...
+  4.7 KiB  IDEAS.md
+
+Files            20 of 57 files
+Total            12.4 MiB
+```
+
+Sizes are committed blob sizes read with `git ls-tree -r -l`, so the working
+tree is not scanned and uncommitted changes do not affect the result. A
+submodule has no size of its own and is left out.
+
+The pattern is literal, not a regular expression. One starting with a dot is a
+suffix match, so `.md` finds Markdown; anything else is a substring match on
+the path from the repository root, so `services/` finds everything below that
+directory wherever the repository is checked out. Paths are displayed relative
+to where you run the command.
+
+`--max 0` lifts the limit. `--rev` reads another revision — a branch, tag or
+commit. Sizes are uncompressed blob sizes, not the space they take in a pack.
 
 ## `g branches`
 

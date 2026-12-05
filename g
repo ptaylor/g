@@ -2058,6 +2058,208 @@ cmd_untracked() {
   printf '\n'
 }
 
+# ── g large-files ───────────────────────────────────────────────────────────
+# New rather than ported: the largest-files.sh idea, with the pattern optional
+# and the limit an option. Sizes come from `git ls-tree -r -l`, which reports
+# committed blob sizes without walking the working tree, so a listing at HEAD
+# ignores whatever is uncommitted.
+#
+# Rows are emitted NUL-separated and sorted once with `sort -z`, so a path with
+# a space, tab or newline still counts as one row. The loop that reads the
+# sorted rows runs in the current shell (process substitution), so table_add
+# accumulates rows without a fork per file.
+
+LF_MAX=20
+LF_PATTERN=''
+LF_REV='HEAD'
+LF_REV_GIVEN=false
+
+lf_usage() {
+  section "g large-files — the biggest files git tracks"
+
+  cat <<'EOF'
+Usage:
+  g large-files [PATTERN] [options]
+
+Lists the largest tracked files in the repository, biggest first, using their
+committed blob sizes at REV. Nothing in the working tree is scanned.
+
+PATTERN is literal, not a regular expression. One that starts with a dot
+matches a file-name suffix (".md" finds every Markdown file); anything else
+matches anywhere in the path from the repository root (e.g. "src/components").
+Quote it if it contains shell characters.
+
+Options:
+  -n, --max N        Show at most N files (default 20; 0 shows every match)
+      --rev REV      Measure the tree at REV instead of HEAD
+  -h, --help         Show this help
+EOF
+
+  printf '\n'
+}
+
+cmd_large_files() {
+  LF_MAX=20
+  LF_PATTERN=''
+  LF_REV='HEAD'
+  LF_REV_GIVEN=false
+
+  while (( $# )); do
+    case "$1" in
+      -h|--help)
+        lf_usage
+        return 0
+        ;;
+      -n|--max)
+        if (( $# < 2 )); then
+          die 'usage: g large-files [PATTERN] [-n N] [--rev REV]'
+        fi
+        LF_MAX="$2"
+        shift 2
+        ;;
+      -n[0-9]*)
+        LF_MAX="${1#-n}"
+        shift
+        ;;
+      --max=*)
+        LF_MAX="${1#*=}"
+        shift
+        ;;
+      --rev)
+        if (( $# < 2 )); then
+          die 'usage: g large-files [PATTERN] [-n N] [--rev REV]'
+        fi
+        LF_REV="$2"
+        LF_REV_GIVEN=true
+        shift 2
+        ;;
+      --rev=*)
+        LF_REV="${1#*=}"
+        LF_REV_GIVEN=true
+        shift
+        ;;
+      --)
+        shift
+        while (( $# )); do
+          if [[ -n "$LF_PATTERN" ]]; then
+            die 'only one pattern can be given'
+          fi
+          LF_PATTERN="$1"
+          shift
+        done
+        ;;
+      -*)
+        die "unknown option: $1"
+        ;;
+      *)
+        if [[ -n "$LF_PATTERN" ]]; then
+          die 'only one pattern can be given'
+        fi
+        LF_PATTERN="$1"
+        shift
+        ;;
+    esac
+  done
+
+  case "$LF_MAX" in
+    ''|*[!0-9]*) die "not a number of files: ${LF_MAX}" ;;
+  esac
+  # 10# keeps a leading zero from being read as octal by (( )).
+  LF_MAX=$(( 10#$LF_MAX ))
+
+  require_repo
+
+  if ! git rev-parse --verify --quiet "${LF_REV}^{tree}" >/dev/null 2>&1; then
+    if [[ "$LF_REV_GIVEN" == false ]]; then
+      die 'no commits yet — there are no tracked files'
+    fi
+    die "not a revision with a tree: ${LF_REV}"
+  fi
+
+  local root pat suffix=false
+  root=$(git rev-parse --show-toplevel)
+  pat="$LF_PATTERN"
+  if [[ "$pat" == .* ]]; then
+    suffix=true
+  fi
+
+  local row lf_meta lf_path lf_bytes lf_size lf_pad lf_disp
+  local matched=0 shown=0 total=0
+
+  table_begin
+  table_add "$(printf '%9s' 'SIZE')" 'FILE'
+
+  while IFS= read -r -d '' row; do
+    lf_bytes="${row%%$'\t'*}"
+    lf_path="${row#*$'\t'}"
+
+    matched=$(( matched + 1 ))
+    if (( LF_MAX > 0 && shown >= LF_MAX )); then
+      continue
+    fi
+
+    _ut_human_bytes_into lf_size "$lf_bytes"
+    printf -v lf_pad '%9s' "$lf_size"
+    relpath_into lf_disp "${root}/${lf_path}"
+    table_add "$lf_pad" "$lf_disp"
+
+    total=$(( total + lf_bytes ))
+    shown=$(( shown + 1 ))
+  done < <(
+    while IFS= read -r -d '' lf_meta; do
+      [[ "$lf_meta" == *$'\t'* ]] || continue
+      lf_bytes="${lf_meta%%$'\t'*}"
+      lf_bytes="${lf_bytes##* }"
+      # A submodule has "-" for its size; only blobs have a byte count. This
+      # is an `if` rather than a `case`: bash 3.2 cannot parse a case
+      # statement inside a process substitution.
+      if [[ -z "$lf_bytes" || "$lf_bytes" == *[!0-9]* ]]; then
+        continue
+      fi
+      lf_path="${lf_meta#*$'\t'}"
+      if [[ -n "$pat" ]]; then
+        if [[ "$suffix" == true ]]; then
+          [[ "$lf_path" == *"$pat" ]] || continue
+        else
+          [[ "$lf_path" == *"$pat"* ]] || continue
+        fi
+      fi
+      printf '%s\t%s\0' "$lf_bytes" "$lf_path"
+    done < <(git ls-tree -r -l -z "$LF_REV") |
+      sort -z -t $'\t' -k1,1nr -k2,2
+  )
+
+  section 'Largest tracked files'
+
+  if (( matched == 0 )); then
+    printf '\n'
+    if [[ -n "$LF_PATTERN" ]]; then
+      muted "No tracked files match '${LF_PATTERN}'."
+    else
+      muted 'No tracked files.'
+    fi
+    printf '\n'
+    return 0
+  fi
+
+  table_flush
+
+  printf '\n'
+  if [[ -n "$LF_PATTERN" ]]; then
+    kv 'Pattern' "$LF_PATTERN"
+  fi
+  if [[ "$LF_REV_GIVEN" == true ]]; then
+    kv 'Revision' "$LF_REV"
+  fi
+  if (( shown < matched )); then
+    kv 'Files' "${shown} of ${matched} files"
+  else
+    kv 'Files' "$(_plural "$matched" '1 file' "${matched} files")"
+  fi
+  kv 'Total' "$(paint "$C_BOLD" "$(_ut_human_bytes "$total")")"
+  printf '\n'
+}
+
 # ── g status ────────────────────────────────────────────────────────────────
 # New rather than ported: ~/bitbucket/pftylr/utils/git has no status script.
 #
@@ -5705,6 +5907,7 @@ Commands:
   status              Branch, upstream and every changed file, as one report
   sync                Commit, update and push one cached repository
   untracked           List untracked files with size and age
+  large-files         List the biggest tracked files, biggest first
   gc                  Reclaim space in the repository
   worktree, wt        List worktrees and open or create one for a branch
 
@@ -5774,6 +5977,9 @@ run_cmd() {
       ;;
     untracked)
       cmd_untracked "$@"
+      ;;
+    large-files)
+      cmd_large_files "$@"
       ;;
     sync)
       cmd_sync "$@"
