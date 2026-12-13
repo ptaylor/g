@@ -616,6 +616,7 @@ g branch-delete             # list, then confirm each deletion
 g branch-delete -n          # list only
 g branch-delete -y          # delete every candidate without asking
 g branch-delete -f          # also offer branches not merged yet
+g branch-delete -r          # delete the origin branch as well
 g branch-delete -b develop  # compare against another base
 ```
 
@@ -661,12 +662,20 @@ from under a working tree.
 `--force` widens the list to branches whose work is *not* in the base. Each is
 marked `forced` and still needs confirming unless `-y` is given, so it is a
 deliberate way to clear work you have decided to drop, not a shortcut past the
-prompt.
+prompt. With `--remote` it applies on origin too, but only when the remote tip
+is the same work; a remote branch that has moved ahead is still kept.
 
-Only local branches are deleted; a remote branch of the same name is left
-alone. Every tip is appended to a timestamped log in the git directory before
-the branch goes, so `git branch NAME SHA` brings one back. Without a terminal
-to confirm at, the command lists and stops unless `-y` is given.
+Only local branches are deleted by default. `--remote` also deletes the
+same-name branch on origin, but only after checking that the remote tip is
+merged too — the local verdict alone is not enough, because the remote may have
+commits you have not fetched. The deletion uses `--force-with-lease` pinned to
+the tip that was checked, so a commit pushed since the fetch makes the delete
+fail instead of disappearing. A remote branch that has moved beyond proven
+work is kept and named in a warning. Every tip is appended to a timestamped
+log in the git directory before the branch goes — local and remote — so
+`git branch NAME SHA` or `git push origin SHA:refs/heads/NAME` brings one back.
+Without a terminal to confirm at, the command lists and stops unless `-y` is
+given.
 
 ## `g branch-summary`
 

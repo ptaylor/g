@@ -1909,6 +1909,7 @@ cmd_branches() {
 BD_DRY_RUN=false
 BD_YES=false
 BD_FORCE=false
+BD_REMOTE=false
 BD_FETCH=true
 BD_USE_PR=true
 BD_BASE=''
@@ -1947,14 +1948,19 @@ Options:
   -y, --yes        Delete every candidate without asking
   -f, --force      Also offer branches whose work is not in the base yet.
                    Each still has to be confirmed unless --yes is given
+  -r, --remote     Also delete the matching origin branch, but only after
+                   checking that its tip is merged too
   -b, --base REF   Compare against REF instead of the detected base branch
       --no-pr      Do not read merged pull requests with gh
       --no-fetch   Do not fetch origin before comparing
   -h, --help       Show this help
 
-Only local branches are deleted. A remote branch of the same name is left
-alone, and the tip of every deleted branch is logged under the git directory
-so it can be restored with `git branch NAME SHA`.
+Only local branches are deleted by default. With --remote the same-name branch
+on origin is deleted as well, using --force-with-lease so a branch pushed since
+the fetch is refused rather than lost. A remote branch whose tip has moved
+beyond what is proven merged is kept and called out. The tip of every deleted
+branch is logged under the git directory so it can be restored with
+`git branch NAME SHA` (local) or `git push origin SHA:refs/heads/NAME`.
 EOF
 
   printf '\n'
@@ -1964,6 +1970,7 @@ cmd_branch_delete() {
   BD_DRY_RUN=false
   BD_YES=false
   BD_FORCE=false
+  BD_REMOTE=false
   BD_FETCH=true
   BD_USE_PR=true
   BD_BASE=''
@@ -1984,6 +1991,10 @@ cmd_branch_delete() {
         ;;
       -f|--force)
         BD_FORCE=true
+        shift
+        ;;
+      -r|--remote)
+        BD_REMOTE=true
         shift
         ;;
       --no-pr)
@@ -2083,9 +2094,10 @@ cmd_branch_delete() {
   fi
 
   local -a c_name=() c_tip=() c_short=() c_reason=()
+  local -a c_remote=() c_rtip=()
   local -a k_name=() k_tip=() k_reason=()
   local tip ref name short reason eligible unverifiable in_wt wt_at i root
-  local pr_out pr_num pr_oid ahead
+  local pr_out pr_num pr_oid ahead rt remote_state
   local not_merged=0
 
   while IFS=' ' read -r tip ref; do
@@ -2206,10 +2218,38 @@ cmd_branch_delete() {
       fi
     fi
 
+    # With --remote, the origin branch must be provably safe too. A remote tip
+    # equal to the local tip, or an ancestor of it, is covered by the local
+    # verdict. A remote tip that has moved is accepted only if it is merged
+    # into a base root or patch-identical to one; anything else is kept, and
+    # --force does not override that: there may be commits there we never saw.
+    remote_state='none'
+    rt=''
+    if [[ "$BD_REMOTE" == true ]]; then
+      if rt=$(git rev-parse --verify --quiet "refs/remotes/origin/${name}" 2>/dev/null); then
+        remote_state='ok'
+        if [[ "$rt" != "$tip" ]] &&
+          ! git merge-base --is-ancestor "$rt" "$tip" 2>/dev/null; then
+          remote_state='blocked'
+          for root in "${roots[@]}"; do
+            if git merge-base --is-ancestor "$rt" "$root" 2>/dev/null ||
+              _bd_patch_equivalent "$rt" "$root"; then
+              remote_state='ok'
+              break
+            fi
+          done
+        fi
+      else
+        rt=''
+      fi
+    fi
+
     c_name[${#c_name[@]}]="$name"
     c_tip[${#c_tip[@]}]="$tip"
     c_short[${#c_short[@]}]="$short"
     c_reason[${#c_reason[@]}]="$reason"
+    c_remote[${#c_remote[@]}]="$remote_state"
+    c_rtip[${#c_rtip[@]}]="$rt"
   done < <(git show-ref --heads 2>/dev/null || true)
 
   section 'Deletion candidates'
@@ -2241,6 +2281,15 @@ cmd_branch_delete() {
     table_flush
   fi
 
+  local would_remote=0 blocked_remote=0
+  for (( i = 0; i < ${#c_remote[@]}; i++ )); do
+    if [[ "${c_remote[$i]}" == 'ok' ]]; then
+      would_remote=$(( would_remote + 1 ))
+    elif [[ "${c_remote[$i]}" == 'blocked' ]]; then
+      blocked_remote=$(( blocked_remote + 1 ))
+    fi
+  done
+
   if [[ "$BD_DRY_RUN" == true ]]; then
     printf '\n'
     kv 'Base' "$base"
@@ -2248,6 +2297,12 @@ cmd_branch_delete() {
       kv 'Not merged' "$(_plural "$not_merged" '1 branch' "${not_merged} branches")"
     fi
     kv 'Would delete' "$(_plural "${#c_name[@]}" '1 branch' "${#c_name[@]} branches")"
+    if [[ "$BD_REMOTE" == true ]]; then
+      kv 'On origin' "$(_plural "$would_remote" '1 branch' "${would_remote} branches")"
+      if (( blocked_remote > 0 )); then
+        kv 'Origin kept' "$(_plural "$blocked_remote" '1 branch' "${blocked_remote} branches")"
+      fi
+    fi
     printf '\n'
     muted 'Nothing was deleted.'
     printf '\n'
@@ -2255,6 +2310,8 @@ cmd_branch_delete() {
   fi
 
   local deleted=0 declined=0 failed=0 log='' git_common out
+  local remote_deleted=0 remote_failed=0
+  local question rtip rshort push_out
 
   if (( ${#c_name[@]} > 0 )); then
     if [[ "$BD_YES" != true ]] && ! have_tty; then
@@ -2263,13 +2320,26 @@ cmd_branch_delete() {
     fi
 
     printf '\n'
+    if [[ "$BD_REMOTE" == true ]]; then
+      for (( i = 0; i < ${#c_name[@]}; i++ )); do
+        if [[ "${c_remote[$i]}" == 'blocked' ]]; then
+          warn "origin/${c_name[$i]} has moved and is not proven merged; it will be kept"
+        fi
+      done
+    fi
+
     for (( i = 0; i < ${#c_name[@]}; i++ )); do
       name="${c_name[$i]}"
       tip="${c_tip[$i]}"
       short="${c_short[$i]}"
 
+      question="Delete branch '${name}' (${short})?"
+      if [[ "$BD_REMOTE" == true && "${c_remote[$i]}" == 'ok' ]]; then
+        question="Delete branch '${name}' (${short}) locally and on origin?"
+      fi
+
       if [[ "$BD_YES" != true ]]; then
-        if ! ask_yes_no "Delete branch '${name}' (${short})?"; then
+        if ! ask_yes_no "$question"; then
           info "kept ${name}"
           declined=$(( declined + 1 ))
           continue
@@ -2287,6 +2357,34 @@ cmd_branch_delete() {
       if out=$(git branch -D -- "$name" 2>&1); then
         ok "deleted ${name} (${short})"
         deleted=$(( deleted + 1 ))
+
+        if [[ "$BD_REMOTE" == true && "${c_remote[$i]}" == 'ok' ]]; then
+          rtip="${c_rtip[$i]}"
+          rshort="${rtip:0:7}"
+          printf '%s %s\n' "$rtip" "origin/${name}" >> "$log"
+
+          # The lease pins the tip that was checked. If someone pushed since
+          # the fetch, this refuses instead of deleting their commit.
+          if push_out=$(git push --quiet origin --delete \
+              --force-with-lease="refs/heads/${name}:${rtip}" "$name" 2>&1); then
+            ok "deleted origin/${name} (${rshort})"
+            remote_deleted=$(( remote_deleted + 1 ))
+          else
+            case "$push_out" in
+              *'remote ref does not exist'*)
+                info "origin/${name} was already gone"
+                remote_deleted=$(( remote_deleted + 1 ))
+                ;;
+              *)
+                err "could not delete origin/${name}"
+                if [[ -n "$push_out" ]]; then
+                  printf '%s\n' "$push_out" | relay
+                fi
+                remote_failed=$(( remote_failed + 1 ))
+                ;;
+            esac
+          fi
+        fi
       else
         err "could not delete ${name}"
         if [[ -n "$out" ]]; then
@@ -2317,10 +2415,22 @@ cmd_branch_delete() {
   if (( failed > 0 )); then
     kv 'Failed' "$failed"
   fi
+  if [[ "$BD_REMOTE" == true ]]; then
+    kv 'On origin' "$(_plural "$remote_deleted" '1 branch' "${remote_deleted} branches")"
+    if (( blocked_remote > 0 )); then
+      kv 'Origin kept' "$(_plural "$blocked_remote" '1 branch' "${blocked_remote} branches")"
+    fi
+    if (( remote_failed > 0 )); then
+      kv 'Origin failed' "$remote_failed"
+    fi
+  fi
   if [[ -n "$log" ]]; then
     kv 'Log' "$(relpath "$log")"
     printf '\n'
-    muted 'Restore a branch with: git branch NAME SHA'
+    muted 'Restore locally with: git branch NAME SHA'
+    if (( remote_deleted > 0 )); then
+      muted 'Restore on origin with: git push origin SHA:refs/heads/NAME'
+    fi
   fi
   printf '\n'
 }
